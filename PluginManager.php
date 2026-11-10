@@ -45,9 +45,18 @@ final class PluginManager
 
     public function Enable(string $Name): void
     {
+        $this->EnableMany([$Name]);
+    }
+
+    /** Enable a batch atomically with best-effort shutdown on partial boot failure. */
+    public function EnableMany(array $Names): void
+    {
         $NewlyEnabled = [];
         try {
-            $this->EnableRecursive($Name, $NewlyEnabled);
+            foreach ($Names as $Name) {
+                if (!is_string($Name)) { throw new PluginException('Plugin identifier must be a string.'); }
+                $this->EnableRecursive($Name, $NewlyEnabled);
+            }
         } catch (Throwable $Error) {
             foreach (array_reverse($NewlyEnabled) as $EnabledName) {
                 try { $this->DisableInternal($EnabledName); }
@@ -55,6 +64,31 @@ final class PluginManager
             }
             throw $Error;
         }
+    }
+
+    /** Resolve prerequisites in dependency-first order without booting code. */
+    public function ResolveActivationOrder(array $Names): array
+    {
+        $Visited = [];
+        $Visiting = [];
+        $Order = [];
+        $Visit = function (string $Name) use (&$Visit, &$Visited, &$Visiting, &$Order): void {
+            if (isset($Visited[$Name])) { return; }
+            if (isset($Visiting[$Name])) {
+                throw new PluginException('Circular plugin dependency: ' . $Name);
+            }
+            $Plugin = $this->Registered[$Name] ?? throw new PluginException('Unknown plugin: ' . $Name);
+            $Visiting[$Name] = true;
+            foreach ($Plugin->GetDependencies() as $Dependency) { $Visit($Dependency); }
+            unset($Visiting[$Name]);
+            $Visited[$Name] = true;
+            $Order[] = $Name;
+        };
+        foreach ($Names as $Name) {
+            if (!is_string($Name)) { throw new PluginException('Plugin identifier must be a string.'); }
+            $Visit($Name);
+        }
+        return $Order;
     }
 
     /** @param list<string> $NewlyEnabled */
@@ -88,6 +122,35 @@ final class PluginManager
             }
         }
         $this->DisableInternal($Name);
+    }
+
+    /** Stop a plugin and all active transitive dependents, leaving unrelated plugins running. */
+    public function DisableCascade(string $Name): void
+    {
+        if (!$this->IsEnabled($Name)) { return; }
+        $Targets = [$Name => true];
+        do {
+            $Changed = false;
+            foreach ($this->Enabled as $Other => $_) {
+                if (isset($Targets[$Other])) { continue; }
+                foreach ($this->Registered[$Other]->GetDependencies() as $Dependency) {
+                    if (isset($Targets[$Dependency])) {
+                        $Targets[$Other] = true;
+                        $Changed = true;
+                        break;
+                    }
+                }
+            }
+        } while ($Changed);
+        $FirstError = null;
+        foreach (array_reverse(array_keys($this->Enabled)) as $Other) {
+            if (!isset($Targets[$Other])) { continue; }
+            try { $this->DisableInternal($Other); }
+            catch (Throwable $Error) { $FirstError ??= $Error; }
+        }
+        if ($FirstError !== null) {
+            throw new PluginException('Some dependent plugins failed to stop.', previous: $FirstError);
+        }
     }
 
     private function DisableInternal(string $Name): void
